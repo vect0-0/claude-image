@@ -100,8 +100,14 @@ function sourcesOf(output: unknown, tool?: string): Source[] {
 
   const files: Source[] = [...deliveredImages(output).map(file => ({ file })), ...deliveredModels(output).map(model => ({ model }))]
   const text = outputText(output)
-
-  return text !== undefined && hasImageSequence(text) ? [...files, { text, saved: savedPath(output) }] : files
+  const saved = savedPath(output)
+  if (tool === 'Read' && typeof output === 'object' && output !== null) {
+    const read = output as { type?: string; file?: { base64?: string } }
+    if (read.type === 'image' && typeof read.file?.base64 === 'string' && read.file.base64.length > 0) {
+      files.push({ data: read.file.base64, name: 'Read image' })
+    }
+  }
+  return text !== undefined && hasImageSequence(text) ? [...files, { text, saved }] : files
 }
 
 /** The output with its image data cut out, as the row shows it; `shown` counts what is drawn. */
@@ -775,6 +781,7 @@ export const register: Register = (on, settings) => {
   // pixels over the cell previews.
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    await $.command.register({ name: 'image-preview', description: 'Preview a local image in the transcript' }).catch(() => undefined)
     const options = readOptions(settings, $.plugin.root)
 
     // What this machine can draw: diagrams (mmdc), 3D models (Pillow). A failed check
@@ -962,6 +969,20 @@ export const register: Register = (on, settings) => {
     }
 
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'image-preview' }, ($, e) => {
+    const path = e.args.trim()
+    return { text: path ? 'Image preview' : 'Usage: /image-preview /absolute/path.png' }
+  })
+
+  on('ui.render', { component: 'CommandOutput', props: { command: 'image-preview' } }, async ($, e, next) => {
+    const path = e.props.args.trim()
+    if (e.surface !== 'terminal' || e.props.isErrored || !path.startsWith('/') || !/\.(png|jpe?g)$/i.test(path)) return next(e)
+    const { nodes } = await previews($, e, settings, [{ file: path }], true)
+    const base = await next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box flexDirection="column">{base}{nodes}</Box>
   }).catch(($, e, next) => next(e))
 
   // A call drawn on its own row: the pictures go under its result. One hook for
