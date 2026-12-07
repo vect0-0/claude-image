@@ -15,9 +15,9 @@ keep the screen right:
    of the box. When a box moves, all its marker cells change, Claude Code paints
    them, and the box is found and drawn in its new place. Box cells never equal
    text or blank cells, so no piece of an old image stays outside a box.
-2. When Claude Code paints part of a drawn image again but the box has not
-   moved (a menu was drawn over it and is gone, say), the painted cells are box
-   cells and no marker of that box shows: the image is drawn again in place.
+2. When Claude Code paints part of a drawn image again, matching glyphs can
+   identify rows of the box even when their markers are only partly restored.
+   Only clean runs are repaired; rows still covered by a menu are left alone.
 
 A box is drawn only where it stands still for one look, and only the rows of it
 that are on the screen, so a draw never scrolls the screen. Before any draw the
@@ -55,6 +55,7 @@ SIGNATURE = "⣿"
 MARKER_CELLS = 5
 BLANK = 0x2800
 CHUNK = 65536  # base64 characters in one FilePart
+MAX_INJECT_BYTES = 256 * 1024  # bound each complete image transfer, not just each FilePart
 SETTLE_SECONDS = 0.03  # let a frame that is being written finish first
 QUIET_SECONDS = 0.3  # draw when the screen has not changed for this long
 BUSY_STEADY_SECONDS = 2.0  # or, while it keeps changing (a turn runs), when a box stood still this long
@@ -258,10 +259,14 @@ def style(line, column):
         return None
 
 
-def is_image(line, column):
+def image_kind(line, column):
     found = style(line, column)
+    kind = found.image if found is not None else None
+    return kind.name if kind is not None and kind.name != "NONE" else None
 
-    return found is not None and found.image is not None and found.image.name == "ITERM2"
+
+def is_image(line, column):
+    return image_kind(line, column) == "ITERM2"
 
 
 class Snapshot:
@@ -270,7 +275,7 @@ class Snapshot:
     The API builds a new LineContents, parsing all its style runs, at every
     call of `line`, and a look asks for the same rows many times: for markers,
     for damage, for clean runs. Here a row is read once, into a list of
-    (text, is an image) for each cell.
+    (text, image protocol or None) for each cell.
     """
 
     def __init__(self, contents):
@@ -292,13 +297,13 @@ class Snapshot:
         return self.line(row).string
 
     def cells(self, row, width):
-        """(text, is an image) for the first `width` cells of a row, at least."""
+        """(text, image protocol or None) for the first `width` cells, at least."""
         found = self.rows.get(row)
 
         if found is None or len(found) < width:
             line = self.line(row)
             found = found or []
-            found.extend((cell(line, column), is_image(line, column)) for column in range(len(found), width))
+            found.extend((cell(line, column), image_kind(line, column)) for column in range(len(found), width))
             self.rows[row] = found
 
         return found
@@ -335,7 +340,7 @@ def markers_in(contents, width):
         if not BRAILLE.search(screen.text(row)):
             continue
 
-        texts = [text for text, _ in screen.cells(row, width)]
+        texts = [text if image is None else "" for text, image in screen.cells(row, width)]
 
         for column in range(max(0, width - MARKER_CELLS + 1)):
             if not is_braille(texts[column]):
@@ -391,53 +396,54 @@ def sequence(row, column, columns, rows, data):
 BLANKS = (" ", "⠀", "", "\x00")
 
 
-def damage(placement, contents, overlays):
-    """How a drawn image stands now.
-
-    "intact":  every cell still shows the image.
-    "painted": Claude Code painted cells of it again, each with the glyph that
-               render.py drew there, one or more of them not blank: the box is
-               still here, so the image can go back.
-    "covered": something else sits on part of it (a hint, a menu): keep
-               watching; when it goes, the box cells come back as "painted".
-    "gone":    nothing of the image or the box is left.
-    """
-    screen = snapshot(contents)
-    images = matching = foreign = 0
+def row_state(cells, marker, index, column, columns, overlays, tracked):
+    """Only a tracked row may use image cells as evidence: the API gives no image ID."""
+    images = foreign = 0
     telling = False
-    end = placement["column"] + placement["columns"]
 
-    for index in range(placement["rows"]):
-        row = placement["top"] + index
+    for offset in range(columns):
+        text, image = cells[column + offset]
 
-        if not 0 <= row < screen.number_of_lines:
-            continue  # off the screen: what is left is all that can be checked
+        if image == "ITERM2" and tracked:
+            images += 1
+            continue
 
-        cells = screen.cells(row, end)
+        expected = overlays.glyph(marker, index, offset)
 
-        for offset in range(placement["columns"]):
-            text, image = cells[placement["column"] + offset]
+        if not image and expected is not None and (text == expected or (text in BLANKS and expected in BLANKS)):
+            telling = telling or text not in BLANKS
+        else:
+            foreign += 1
 
-            if image:
-                images += 1
-                continue
-
-            expected = overlays.glyph(placement["marker"], placement["first"] + index, offset)
-
-            if expected is not None and (text == expected or (text in BLANKS and expected in BLANKS)):
-                matching += 1
-                telling = telling or text not in BLANKS
-            else:
-                foreign += 1
-
-    if foreign == 0 and matching == 0:
+    if images == columns:
         return "intact"
+    if telling and not foreign:
+        return "painted"
+    # Matching blanks cannot prove that the box is still here, nor that it is gone.
+    if images or telling or not foreign:
+        return "covered"
+    return "gone"
 
-    if foreign == 0:
-        return "painted" if telling else "covered"
 
-    # A blank cell matches a blank of the box by chance: only glyphs tell that the box is there.
-    return "gone" if images == 0 and not telling else "covered"
+def damage(placement, contents, overlays):
+    """A clean painted row can be repaired even if other rows are still covered."""
+    screen = snapshot(contents)
+    top, column, columns = placement["top"], placement["column"], placement["columns"]
+    states = {
+        row_state(
+            screen.cells(row, column + columns), placement["marker"], placement["first"] + row - top,
+            column, columns, overlays, tracked=True,
+        )
+        for row in range(max(0, top), min(screen.number_of_lines, top + placement["rows"]))
+    }
+
+    if "painted" in states:
+        return "painted"
+    if states == {"intact"}:
+        return "intact"
+    if states & {"intact", "covered"}:
+        return "covered"
+    return "gone"
 
 
 def signature(placement, contents):
@@ -449,11 +455,11 @@ def signature(placement, contents):
     return (placement["top"],) + tuple(tuple(screen.cells(row, end)[placement["column"] : end]) for row in rows)
 
 
-def clean_runs(marker, top, column, first, last, contents, overlays):
-    """The runs of box rows that show only the box: its glyphs, or its image.
+def clean_runs(marker, top, column, first, last, contents, overlays, *, tracked=False, skip=()):
+    """Runs of rows with repaint evidence and no foreign cells.
 
-    A row with anything else on it (Claude Code draws hints and menus over the
-    transcript) is left out, so the image never hides them.
+    Do not re-inject already intact rows or draw over rows covered by a menu.
+    A new box may use only its exact glyphs, not an unidentified image cell.
     """
     screen = snapshot(contents)
     columns = overlays.loaded[marker][0]
@@ -462,23 +468,14 @@ def clean_runs(marker, top, column, first, last, contents, overlays):
 
     for index in range(first, last + 1):
         cells = screen.cells(top + index, column + columns)
-        clean = True
+        painted = (
+            top + index not in skip
+            and row_state(cells, marker, index, column, columns, overlays, tracked) == "painted"
+        )
 
-        for offset in range(columns):
-            text, image = cells[column + offset]
-
-            if image:
-                continue
-
-            expected = overlays.glyph(marker, index, offset)
-
-            if expected is None or not (text == expected or (text in BLANKS and expected in BLANKS)):
-                clean = False
-                break
-
-        if clean and start is None:
+        if painted and start is None:
             start = index
-        elif not clean and start is not None:
+        elif not painted and start is not None:
             runs.append((start, index - 1))
             start = None
 
@@ -504,6 +501,8 @@ class Watcher:
         self.placements = []  # what this daemon drew and has not seen broken
         self.seen = {}  # box -> when it was first seen where it is
         self.scrolled = None  # lines above the screen at the last look
+        self.width = None
+        self.drawn_this_look = []  # an inject may not show up in the next read yet
         # When the screen last changed. Claude Code writes each frame as a
         # synchronized update, and what the API reports can lag a frame that is
         # arriving: a draw made then lands where the box was, not where it is.
@@ -532,12 +531,18 @@ class Watcher:
         above = screen.number_of_lines_above_screen
         width = self.session.grid_size.width
 
-        # Lines that went into the scrollback took the images with them.
-        if self.scrolled is not None and above != self.scrolled:
-            for placement in self.placements:
-                placement["top"] -= above - self.scrolled
+        # Ordinary output scroll carries images up. A width reflow or a counter
+        # reset cannot be mapped this way: rediscover the box from its glyphs.
+        if self.scrolled is not None:
+            if width != self.width or above < self.scrolled:
+                self.placements.clear()
+                self.seen.clear()
+            elif above != self.scrolled:
+                for placement in self.placements:
+                    placement["top"] -= above - self.scrolled
 
-        self.scrolled = above
+        self.scrolled, self.width = above, width
+        self.drawn_this_look.clear()
         boxes = list(spans(markers_in(screen, width)))
 
         # 1. The images already drawn: still whole, painted over in place, covered, or gone.
@@ -546,7 +551,6 @@ class Watcher:
             try:
                 await self.check(placement, screen, boxes, above)
             except Exception as problem:
-                self.drop(placement)
                 debug("error checking %s: %s: %s" % (placement["marker"], type(problem).__name__, problem))
 
         # 2. Boxes on the screen that show their markers: draw the image.
@@ -564,10 +568,10 @@ class Watcher:
 
     async def check(self, placement, screen, boxes, above):
         top = placement["top"] - placement["first"]  # the screen row of the box's row 0
-        moved = any(box[0] == placement["marker"] and box[2] != top for box in boxes)
-
-        if placement["top"] + placement["rows"] <= 0 or placement["top"] >= screen.number_of_lines or moved:
-            self.drop(placement)  # off the screen, or the box is somewhere else now
+        # A marker names image content, not an instance. Another copy elsewhere
+        # does not invalidate this one; inspect the cells at this placement.
+        if placement["top"] + placement["rows"] <= 0 or placement["top"] >= screen.number_of_lines:
+            self.drop(placement)  # off the mutable screen
             return
 
         if self.overlays.get(placement["marker"]) is None:
@@ -577,11 +581,13 @@ class Watcher:
         mark = signature(placement, screen)
 
         if mark == placement.get("signature"):
-            return  # its cells are as they were at the last look, and so is its state
+            placement.pop("pending", None)
+            return  # its cells are as they were at the last look in which no repair was needed
 
         state = damage(placement, screen, self.overlays)
 
         if state in ("intact", "covered"):
+            placement.pop("pending", None)
             placement["signature"] = mark
             return
 
@@ -591,24 +597,21 @@ class Watcher:
             self.drop(placement)
             return
 
-        # Painted over in place. Wait for a quiet screen, as step 2 does, then read
-        # it again just before the draw: Claude Code may have moved or covered the box.
-        wait = self.wait_needed(time.monotonic(), time.monotonic())
+        # Like new boxes, stable repairs must be able to draw during a busy turn.
+        now = time.monotonic()
+        pending = placement.get("pending")
+        if pending is None or pending[0] != mark:
+            pending = placement["pending"] = (mark, now)
+
+        wait = self.wait_needed(now, pending[1])
 
         if wait > 0:
             self.wake(wait + 0.01)
             return
 
-        fresh = await self.read()
-
-        if fresh.number_of_lines_above_screen != above or damage(placement, fresh, self.overlays) != "painted":
-            self.wake(0)  # it changed: the next look decides what it is now
-            return
-
-        self.drop(placement)
         first = max(placement["first"], -top)
-        last = min(placement["first"] + placement["rows"] - 1, fresh.number_of_lines - 1 - top)
-        await self.draw(placement["marker"], top, placement["column"], first, last, fresh)
+        last = min(placement["first"] + placement["rows"] - 1, screen.number_of_lines - 1 - top)
+        await self.draw(placement["marker"], top, placement["column"], first, last, screen, tracked=True)
 
     async def show(self, box, screen, above, width, now):
         marker, column, top, first, last = box
@@ -618,62 +621,95 @@ class Watcher:
             return
 
         columns, rows, _ = found
-        last = min(last, rows - 1)
-        first_row, last_row = top + first, top + last
-
-        # Only rows that are on the screen: an image below the last row would scroll it.
-        if first > last or first_row < 0 or last_row >= screen.number_of_lines or column + columns > width:
+        if first >= rows or column + columns > width:
             return
 
-        wait = self.wait_needed(now, self.seen.setdefault(box, now))
-
+        since = self.seen.setdefault(box, now)
+        wait = self.wait_needed(now, since)
+        # A box at the top of the writable screen may lose its first rows to
+        # scrollback before the normal quiet interval expires. Prefer an early
+        # attempt after two observations; draw_rows still verifies every cell
+        # against a fresh snapshot immediately before injection.
+        if top <= 2 and wait > 0:
+            wait = min(wait, max(0, SETTLE_SECONDS - (now - since)))
         if wait > 0:
             self.wake(wait + 0.01)
             return
 
-        # Read the screen again just before the draw: the box must still be there.
-        fresh = await self.read()
+        if top < 0:
+            debug("box %s: %d leading rows already outside writable screen" % (marker, min(rows, -top)))
 
-        if fresh.number_of_lines_above_screen != above or box not in set(spans(markers_in(fresh, width))):
-            self.wake(0)
-            return
+        # Markers locate the box, but exact glyphs determine which rows are safe.
+        # Inspect the entire visible box, not just the span between full markers.
+        first = max(0, -top)
+        last = min(rows - 1, screen.number_of_lines - 1 - top)
+        await self.draw(marker, top, column, first, last, screen)
 
-        await self.draw(marker, top, column, first, last, fresh)
+    async def draw(self, marker, top, column, first, last, screen, *, tracked=False):
+        columns = self.overlays.loaded[marker][0]
+        # A signaled repaint can still show up in step 2's snapshot after
+        # step 1 has already repaired it; exclude those rows, not the full run.
+        skip = {
+            row
+            for lo, hi, left, right in self.drawn_this_look
+            if left < column + columns and column < right
+            for row in range(lo, hi)
+        }
+        runs = clean_runs(marker, top, column, first, last, screen, self.overlays, tracked=tracked, skip=skip)
+        for first_row, last_row in runs:
+            if not await self.draw_rows(marker, top, column, first_row, last_row, screen):
+                break  # a scroll or repaint invalidated these candidates
 
-    async def draw(self, marker, top, column, first, last, contents):
-        for run in clean_runs(marker, top, column, first, last, contents, self.overlays):
-            await self.draw_rows(marker, top, column, run[0], run[1])
-
-    async def draw_rows(self, marker, top, column, first, last):
-        columns, rows, _ = self.overlays.get(marker)
+    async def draw_rows(self, marker, top, column, first, last, screen):
+        columns, rows, _ = self.overlays.loaded[marker]
+        start, end = top + first, top + last + 1
         data = self.overlays.rows(marker, first, last)
 
         if data is None:
-            return
+            return True
 
-        # The new image replaces any older one of this box on these rows.
-        self.placements[:] = [
-            placement
-            for placement in self.placements
-            if not (
-                placement["marker"] == marker
-                and placement["top"] - placement["first"] == top
-                and placement["first"] <= last
-                and first <= placement["first"] + placement["rows"] - 1
-            )
-        ]
-        self.placements.append(
-            {
-                "marker": marker,
-                "first": first,
-                "top": top + first,
-                "column": column,
-                "rows": last - first + 1,
-                "columns": columns,
-            }
-        )
-        debug("draw %s rows %d-%d of %d at screen row %d, %d bytes" % (marker, first, last, rows, top + first, len(data)))
-        await self.session.async_inject(self.encode(top + first, column, columns, last - first + 1, data))
+        encoded = self.encode(start, column, columns, end - start, data)
+        if len(encoded) > MAX_INJECT_BYTES and first < last:
+            middle = (first + last) // 2
+            if not await self.draw_rows(marker, top, column, first, middle, screen):
+                return False
+            return await self.draw_rows(marker, top, column, middle + 1, last, screen)
+
+        placement = {"marker": marker, "first": first, "top": start, "column": column,
+                     "rows": end - start, "columns": columns}
+        # Cropping can be slow. Revalidate each run independently after
+        # cropping it; injecting the preceding run may have taken time too.
+        fresh = await self.read()
+        if (fresh.number_of_lines_above_screen != screen.number_of_lines_above_screen
+                or fresh.number_of_lines != screen.number_of_lines
+                or self.session.grid_size.width != self.width
+                or column + columns > self.width
+                or signature(placement, fresh) != signature(placement, screen)):
+            self.wake(0)
+            return False
+
+        debug("draw %s rows %d-%d of %d at screen row %d, %d bytes" % (marker, first, last, rows, start, len(data)))
+        await self.session.async_inject(encoded)
+        self.drawn_this_look.append((start, end, column, column + columns))
+
+        # Only replace bookkeeping for the successful rows of this instance.
+        # Siblings may be intact or covered by a menu, and must remain tracked.
+        for old in list(self.placements):
+            if old["marker"] != marker or old["column"] != column or old["top"] - old["first"] != top:
+                continue
+
+            old_first, old_end = old["first"], old["first"] + old["rows"]
+            if old_end <= first or last < old_first:
+                continue
+
+            self.drop(old)
+            for lo, hi in ((old_first, first), (last + 1, old_end)):
+                if lo < hi:
+                    self.placements.append({"marker": marker, "first": lo, "top": top + lo,
+                                            "column": column, "rows": hi - lo, "columns": columns})
+
+        self.placements.append(placement)
+        return True
 
     def encode(self, row, column, columns, rows, data):
         """The bytes that draw one image: a terminal other than iTerm2 may need others."""

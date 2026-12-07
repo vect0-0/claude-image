@@ -55,9 +55,10 @@ class Line:
 
 
 class Screen:
-    def __init__(self, rows, width=40):
+    def __init__(self, rows, width=40, above=0):
         self.rows = [Line(list(row.ljust(width))) if isinstance(row, str) else Line(row) for row in rows]
         self.number_of_lines = len(self.rows)
+        self.number_of_lines_above_screen = above
 
     def line(self, row):
         return self.rows[row]
@@ -162,10 +163,14 @@ class CleanRunsTests(unittest.TestCase):
         runs = overlay.clean_runs(MARKER.hex(), 0, 2, 0, 3, screen, Overlays())
         self.assertEqual(runs, [(0, 1), (3, 3)])
 
-    def test_image_cells_count_as_clean(self):
+    def test_only_tracked_image_cells_count_as_evidence_and_intact_rows_are_skipped(self):
+        partial = box_row(0)
+        partial[8] = None
         imaged = [" ", " "] + [None] * 8 + [" "] * 10
-        screen = Screen([box_row(0), imaged])
-        self.assertEqual(overlay.clean_runs(MARKER.hex(), 0, 2, 0, 1, screen, Overlays()), [(0, 1)])
+        screen = Screen([partial, imaged])
+        args = (MARKER.hex(), 0, 2, 0, 1, screen, Overlays())
+        self.assertEqual(overlay.clean_runs(*args), [])
+        self.assertEqual(overlay.clean_runs(*args, tracked=True), [(0, 0)])
 
 
 class SequenceTests(unittest.TestCase):
@@ -260,6 +265,19 @@ class TimingTests(unittest.TestCase):
         self.assertTrue(woken and woken[0] > 0)
 
 
+    def test_top_box_draws_before_normal_quiet_interval(self):
+        session = Session([Screen([box_row(row) for row in range(2)])])
+        watcher = overlay.Watcher(session, Overlays(rows=2), lambda delay=0: None)
+        with mock.patch.object(overlay.time, 'monotonic', return_value=100.0):
+            watcher.screen_changed()
+            asyncio.run(watcher.look())
+        self.assertEqual(session.injected, [])
+        with mock.patch.object(overlay.time, 'monotonic', return_value=100.0 + overlay.SETTLE_SECONDS + 0.01):
+            watcher.screen_changed()
+            asyncio.run(watcher.look())
+        self.assertEqual(len(session.injected), 1)
+
+
 class WatcherTests(unittest.TestCase):
     def setUp(self):
         # The screen counts as quiet at once, so a box is drawn on the first look.
@@ -269,6 +287,18 @@ class WatcherTests(unittest.TestCase):
 
     def look(self, watcher):
         asyncio.run(watcher.look())
+
+    def test_large_transfer_is_split_into_independent_row_images(self):
+        class Large(Overlays):
+            def rows(self, marker, first, last):
+                return b'x' * (100000 * (last - first + 1))
+
+        session = Session([Screen([box_row(row) for row in range(4)])])
+        watcher = overlay.Watcher(session, Large(), lambda delay=0: None)
+        self.look(watcher)
+        self.assertEqual(len(session.injected), 4)
+        self.assertTrue(all(len(data) <= overlay.MAX_INJECT_BYTES for data in session.injected))
+        self.assertEqual(sorted(p['first'] for p in watcher.placements), [0, 1, 2, 3])
 
     def test_one_failing_box_does_not_stop_the_others(self):
         rows = [joined(box_row(row), other_row(row, left=10)) for row in range(2)]
@@ -335,6 +365,116 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(session.reads, 2)
         self.assertEqual(session.injected, [])
         self.assertEqual(woken, [0])  # another look decides what it is now
+
+    def payloads(self, session):
+        return [base64.b64decode(data.split(b"FilePart=")[1].split(b"\x07")[0]) for data in session.injected]
+
+    def test_scrolled_crop_repairs_one_row_without_forgetting_covered_siblings(self):
+        image = [" "] * 2 + [None] * 8
+        restored_first, restored_last = image.copy(), image.copy()
+        restored_first[8] = restored_last[8] = "█"  # no complete markers
+        menu = image.copy()
+        menu[8] = "x"
+        moved = Screen([restored_first, menu, image], above=11)
+        session = Session([moved])
+        watcher = overlay.Watcher(session, Overlays(), lambda delay=0: None)
+        watcher.width, watcher.scrolled = 40, 10
+        watcher.placements.append({"marker": MARKER.hex(), "first": 0, "top": 0, "column": 2, "rows": 4, "columns": 8})
+
+        self.look(watcher)
+        self.assertEqual(self.payloads(session), [b"png " + MARKER.hex().encode() + b" 1-1"])
+        self.assertIn(b"\x1b[1;3H", session.injected[0])
+
+        session.screens = [Screen([image, restored_last, image], above=11)]
+        self.look(watcher)
+        self.assertEqual(self.payloads(session)[1:], [b"png " + MARKER.hex().encode() + b" 2-2"])
+        self.assertIn(b"\x1b[2;3H", session.injected[1])
+
+    def test_tall_box_draws_only_visible_rows_and_repairs_new_rows_after_scroll(self):
+        session = Session([Screen([box_row(row) for row in range(3)], above=10)])
+        watcher = overlay.Watcher(session, Overlays(rows=8), lambda delay=0: None)
+        self.look(watcher)
+        marker = MARKER.hex().encode()
+        self.assertEqual(self.payloads(session), [b"png " + marker + b" 0-2"])
+        self.assertIn(b"height=3;", session.injected[0])
+
+        image = [" "] * 2 + [None] * 8
+        session.screens = [Screen([image, image, box_row(3)], above=11)]
+        self.look(watcher)
+        self.assertEqual(self.payloads(session), [b"png " + marker + b" 0-2", b"png " + marker + b" 3-3"])
+        self.assertIn(b"\x1b[3;3H", session.injected[1])
+        self.assertEqual([(p["first"], p["top"]) for p in watcher.placements], [(0, -1), (3, 2)])
+
+    def test_same_marker_elsewhere_does_not_discard_a_surviving_placement(self):
+        image = [" "] * 2 + [None] * 8
+        partial = image.copy()
+        partial[8] = "█"
+        session = Session([Screen([partial, image, box_row(0), box_row(1)])])
+        watcher = overlay.Watcher(session, Overlays(rows=2), lambda delay=0: None)
+        watcher.placements.append({"marker": MARKER.hex(), "first": 0, "top": 0, "column": 2, "rows": 2, "columns": 8})
+        self.look(watcher)
+        self.assertEqual([p["top"] for p in watcher.placements], [1, 0, 2])
+        self.assertEqual(len(session.injected), 2)
+
+    def test_same_marker_at_same_top_in_different_columns_tracks_both(self):
+        rows = [joined(box_row(row)[:10], box_row(row, left=10)) for row in range(2)]
+        session = Session([Screen(rows)])
+        watcher = overlay.Watcher(session, Overlays(rows=2), lambda delay=0: None)
+        self.look(watcher)
+        self.assertEqual([p["column"] for p in watcher.placements], [2, 20])
+
+    def test_later_run_is_revalidated_after_the_first_injection(self):
+        covered = box_row(1)
+        covered[8] = "x"
+        visible = Screen([box_row(0), covered, box_row(2)])
+        menu = Screen([box_row(0), covered, "  some other text"])
+        session = Session([visible, visible, menu])
+        woken = []
+        watcher = overlay.Watcher(session, Overlays(rows=3), woken.append)
+        self.look(watcher)
+        self.assertEqual(self.payloads(session), [b"png " + MARKER.hex().encode() + b" 0-0"])
+        self.assertEqual(woken, [0])
+
+    def test_scroll_between_validation_reads_prevents_injection(self):
+        rows = [box_row(0), box_row(1)]
+        session = Session([Screen(rows, above=1), Screen(rows, above=2)])
+        woken = []
+        watcher = overlay.Watcher(session, Overlays(rows=2), woken.append)
+        self.look(watcher)
+        self.assertEqual(session.injected, [])
+        self.assertEqual(woken, [0])
+
+    def test_failed_injection_keeps_old_coverage_for_retry(self):
+        drawn, painted, overlays, placement = self.painted()
+        session = Session([painted])
+        watcher = overlay.Watcher(session, overlays, lambda delay=0: None)
+        watcher.placements.append(dict(placement))
+        inject = session.async_inject
+        session.async_inject = mock.AsyncMock(side_effect=OSError("inject refused"))
+        self.look(watcher)
+        self.assertEqual(len(watcher.placements), 1)
+        self.assertIn("pending", watcher.placements[0])
+        self.assertEqual(session.injected, [])
+        session.async_inject = inject
+        self.look(watcher)
+        self.assertEqual(len(session.injected), 1)
+
+    def test_stable_markerless_repair_draws_during_continuous_updates(self):
+        drawn, painted, overlays, placement = self.painted()
+        session = Session([painted])
+        woken = []
+        watcher = overlay.Watcher(session, overlays, woken.append)
+        watcher.placements.append(dict(placement))
+        with mock.patch.object(overlay, "QUIET_SECONDS", 0.3), mock.patch.object(overlay.time, "monotonic") as clock:
+            clock.return_value = 100.0
+            watcher.screen_changed()
+            self.look(watcher)
+            self.assertEqual(session.injected, [])
+            self.assertGreater(woken[0], 0)
+            clock.return_value += overlay.BUSY_STEADY_SECONDS + 0.01
+            watcher.screen_changed()
+            self.look(watcher)
+        self.assertEqual(len(session.injected), 1)
 
     def test_an_unchanged_placement_is_not_checked_again(self):
         image = [" ", " "] + [None] * 8
