@@ -1,4 +1,39 @@
-# inline-images
+# Claude Image — inline-images
+
+本项目基于 [chrisns/claude-image-cli-mod](https://github.com/chrisns/claude-image-cli-mod)（MIT），保留上游许可证及功能，新增原生会话图片预览命令、Read 图片结果支持及 iTerm2 Overlay 局部重绘修复。
+
+## 中文快速开始（推荐：iTerm2 + 原生 Image）
+
+实测环境：macOS、iTerm2 3.7.9、Claude Code 2.1.332。无需替换 `claude` 命令。
+
+```bash
+python3 -m venv ~/.claude/inline-images-venv
+~/.claude/inline-images-venv/bin/python -m pip install Pillow
+claude plugin install inline-images --marketplace vect0-0/claude-image --scope user \
+  --config renderer=image \
+  --config python="$HOME/.claude/inline-images-venv/bin/python" \
+  --config mermaid=false --config models=false
+```
+
+在 iTerm2 中启动 `claude`，执行 `/tui fullscreen`，再执行 `/tui` 确认当前为 fullscreen。若插件尚未加载，请重新启动 Claude Code。
+
+在会话中执行 `/image-preview /absolute/path/to/image.jpg`，支持 PNG/JPG。也可让 Claude 使用 Read 读取图片（新增预览逻辑尚未完成真实终端专项验收）。原有 imgcat 和 SendUserFile 等能力保留，但不同工具输出路径的实际显示效果可能不同。
+
+**验收状态：** 用户已确认原生 Image 模式高清大图完整显示；快速滚动时可能暂时缺失部分像素，停止滚动后恢复。用户已接受此行为。用户上传图片自动预览、Agent 自动预览的全部场景尚未验收。经典界面下的 Overlay 模式仍可能存在局部像素缺失，不作为推荐方案。
+
+原生 Image 模式不需要 iTerm2 Python API。若选择旧 Overlay 模式，则另外安装 `iterm2` Python 包并开启 iTerm2 Settings → General → Magic → Enable Python API。可通过插件配置切换 renderer；变更后重启 Claude Code。使用 `/plugin uninstall inline-images` 卸载。
+
+### 开发与测试
+
+```bash
+claude plugin test mod
+~/.claude/inline-images-venv/bin/python -m pip install iterm2
+~/.claude/inline-images-venv/bin/python -m unittest discover -s mod/tests
+```
+
+最近回归：插件 126 项通过，Python 114 项通过、26 项跳过，零失败。自动化测试不替代真实终端视觉验收。以下保留上游英文文档（其中 iTerm2 Overlay 安装说明属于旧方案）。
+
+---
 
 **See the pictures in your Claude Code transcript.**
 
